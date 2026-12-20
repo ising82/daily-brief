@@ -3,7 +3,9 @@ import gzip
 import html
 import json
 import re
+import threading
 import time
+import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
@@ -19,8 +21,38 @@ def now_tw():
 
 # ---------------------------------------------------------------- HTTP
 
+# 單一網址最多等多久（含查網址、連線、下載）。urllib 的 timeout 只管「每次等資料」的間隔，
+# 對方一點一點慢慢回傳時可能永遠等不完，所以另外加一道總時間上限。
+EXTRA_SECONDS = 20
+_slow_hosts = set()   # 這次執行中已經超時的網站：後面同網站的請求直接跳過，不再空等
+
+
+def _open_once(req, timeout):
+    box = {}
+
+    def run():
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                box["v"] = (resp.read(), resp.headers.get("Content-Encoding"))
+        except BaseException as e:  # noqa: BLE001 — 交給外層統一處理
+            box["e"] = e
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(timeout + EXTRA_SECONDS)
+    if t.is_alive():
+        raise TimeoutError(f"超過 {timeout + EXTRA_SECONDS} 秒沒有完成")
+    if "e" in box:
+        raise box["e"]
+    return box["v"]
+
+
 def fetch(url, data=None, headers=None, timeout=25, retries=2):
-    """GET（data 不為 None 時改 POST），回傳 bytes；失敗自動重試。"""
+    """GET（data 不為 None 時改 POST），回傳 bytes；失敗自動重試。
+    同一個網站超時一次後，這次執行就不再連它（避免每個網址都空等到整個排程被強制停掉）。"""
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if host in _slow_hosts:
+        raise RuntimeError(f"{url} 略過：{host} 這次已經超時過")
     hdrs = {"User-Agent": UA, "Accept-Encoding": "gzip"}
     if headers:
         hdrs.update(headers)
@@ -29,11 +61,15 @@ def fetch(url, data=None, headers=None, timeout=25, retries=2):
     for attempt in range(retries + 1):
         try:
             req = urllib.request.Request(url, data=body, headers=hdrs)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-                if resp.headers.get("Content-Encoding") == "gzip":
-                    raw = gzip.decompress(raw)
-                return raw
+            raw, encoding = _open_once(req, timeout)
+            if encoding == "gzip":
+                raw = gzip.decompress(raw)
+            return raw
+        except TimeoutError as e:
+            _slow_hosts.add(host)
+            print(f"  ⏱ {host} 超時，這次執行之後跳過這個網站：{e}", flush=True)
+            last = e
+            break
         except Exception as e:  # noqa: BLE001 — 網路錯誤種類很多，一律重試
             last = e
             if attempt < retries:

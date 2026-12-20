@@ -1,5 +1,7 @@
 """組合所有資料，輸出 docs/data/latest.json、latest.js 與每日封存。"""
 import json
+import threading
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -42,17 +44,59 @@ def _sort_key(e):
     return (e["date"], 1 if e.get("time") else 0, e.get("time", ""), -e["importance"], e["region"])
 
 
+# 五類資料同時抓，總共最多等 COLLECT_LIMIT 秒；還沒抓完的那類記一筆錯誤、用空資料，
+# 其他照常產生網站與推播（排程本身 20 分鐘就會被強制停掉，所以要留時間給後面步驟）。
+COLLECT_LIMIT = 8 * 60
+
+
+def _run_all(jobs, errors):
+    results, threads = {}, {}
+    t0 = time.monotonic()
+    for label, (fn, _empty) in jobs.items():
+        def run(label=label, fn=fn):
+            start = time.monotonic()
+            try:
+                results[label] = fn()
+                print(f"  ✓ {label}（{time.monotonic() - start:.0f} 秒）", flush=True)
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{label}：{e}")
+                print(f"  ✗ {label}：{e}", flush=True)
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        threads[label] = t
+    out = {}
+    for label, t in threads.items():
+        t.join(max(0, COLLECT_LIMIT - (time.monotonic() - t0)))
+        if label in results:
+            out[label] = results[label]
+        else:
+            out[label] = jobs[label][1]
+            if t.is_alive():
+                msg = f"{label}：超過 {COLLECT_LIMIT // 60} 分鐘沒抓完，這次先跳過"
+                errors.append(msg)
+                print(f"  ⏱ {msg}", flush=True)
+    return out
+
+
 def build(site_url=""):
     cfg = load_config()
     now = now_tw()
     today = now.date()
     errors = []
 
-    events = econ.collect(cfg, today, errors)
-    us_events, us_results = earnings.us_earnings(cfg, today, errors)
-    tw_events = earnings.tw_conferences(cfg, today, errors)
-    mkts = markets.collect(cfg, errors)
-    items, top_ids = news.collect(cfg, now, errors)
+    jobs = {
+        "經濟日曆": (lambda: econ.collect(cfg, today, errors), []),
+        "美股財報": (lambda: earnings.us_earnings(cfg, today, errors), ([], [])),
+        "台股法說會": (lambda: earnings.tw_conferences(cfg, today, errors), []),
+        "市場行情": (lambda: markets.collect(cfg, errors), []),
+        "新聞": (lambda: news.collect(cfg, now, errors), ([], [])),
+    }
+    got = _run_all(jobs, errors)
+    events = got["經濟日曆"]
+    us_events, us_results = got["美股財報"]
+    tw_events = got["台股法說會"]
+    mkts = got["市場行情"]
+    items, top_ids = got["新聞"]
 
     n = int(cfg.get("calendar_days", 7))
     start_s, end_s = today.isoformat(), (today + timedelta(days=n - 1)).isoformat()

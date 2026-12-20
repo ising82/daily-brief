@@ -25,9 +25,10 @@ jobs:
     timeout-minutes: 20
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
     env:
       PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"   # 紀錄即時寫出，卡住時看得到卡在哪個資料來源
     steps:
       - uses: actions/checkout@v5
 
@@ -35,6 +36,7 @@ jobs:
         uses: actions/configure-pages@v5
 
       - name: 抓取資料、產生網站
+        id: build
         env:
           SITE_URL: ${{ vars.SITE_URL || steps.pages.outputs.base_url }}
         run: python3 -m briefing build
@@ -54,11 +56,23 @@ jobs:
         with:
           path: docs
 
+      # GitHub 偶爾會找不到剛上傳的網頁檔（Found 0 artifacts），等 30 秒再試一次通常就好
       - id: deployment
+        continue-on-error: true
         uses: actions/deploy-pages@v4
 
-      - name: 發送晨報（網站上線後才送，連結一定是最新的）
-        if: github.event_name == 'schedule' || inputs.notify
+      - name: 網站上線失敗時等 30 秒
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 30
+
+      - id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+
+      # 網站上線就算兩次都失敗也照樣發推播（內容來自剛抓好的資料，只有網頁連結可能晚一點更新）
+      - name: 發送晨報
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (github.event_name == 'schedule' || inputs.notify) }}
         env:
           SITE_URL: ${{ vars.SITE_URL || steps.pages.outputs.base_url }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -66,3 +80,10 @@ jobs:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
         run: python3 -m briefing notify
+
+      # 推播送出後，若網站兩次都上線失敗，讓這次執行標成失敗，GitHub 才會寄信通知
+      - name: 網站兩次都上線失敗
+        if: ${{ !cancelled() && steps.deployment.outcome == 'failure' && steps.deployment_retry.outcome == 'failure' }}
+        run: |
+          echo "::error::網站上線兩次都失敗；推播已照常發送，資料已存進 repo，下次排程會再上線"
+          exit 1
